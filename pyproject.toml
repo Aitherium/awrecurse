@@ -1,14 +1,15 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "awrecurse"
-version = "0.2.0"
+version = "0.2.1"
 description = "Answer a question over a context far larger than the model's window — recursively, with the trace kept."
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "LicenseRef-MITNC-1.0" }
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE"]
 dependencies = [
     "httpx>=0.25.0",
 ]
@@ -27,7 +28,6 @@ Issues = "https://github.com/Aitherium/awrecurse/issues"
 
 [tool.setuptools]
 packages = ["awrecurse"]
-license-files = ["LICENSE"]
 
 [tool.ruff]
 line-length = 100

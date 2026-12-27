@@ -201,6 +201,10 @@ records why in `ranker.last_error`; the read never fails because of it.
 - [awm](https://github.com/Aitherium/awm) — scoped agent memory
 - [awskills](https://github.com/Aitherium/awskills) — portable agent procedures
 
+## Licence
+
+MIT + NO CLAUDE License (MITNC-1.0) (`LicenseRef-MITNC-1.0`). See `LICENSE`.
+
 <!-- aither-ecosystem:start GENERATED from the ecosystem registry. Edits here are overwritten; change the registry instead. -->
 
 ## The aw family
