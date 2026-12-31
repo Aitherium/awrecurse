@@ -25,12 +25,13 @@ from __future__ import annotations
 import hashlib
 import http.client
 import json
+import math
 import os
 import re
 import ssl
 import urllib.error
 import urllib.request
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 _WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}")
 _STOP = frozenset(
@@ -132,6 +133,8 @@ class DecideRanker:
             pending: Dict[int, str] = {}
             for (start, text), a in zip(chunks, answers):
                 p_yes = float(a.get("confidence") or 0.0)
+                if not math.isfinite(p_yes):
+                    raise ValueError(f"door returned non-finite confidence: {p_yes!r}")
                 if a.get("answer") == "no":
                     p_yes = 1.0 - p_yes
                 if a.get("source") == "none":
@@ -157,6 +160,43 @@ class DecideRanker:
             self._post("/decide/outcome", {"decision_id": did, "reward": 1.0 if answered else -1.0})
         except _DOOR_ERRORS as e:
             self.last_error = f"outcome not delivered ({e})"
+
+    @classmethod
+    def from_loop(cls, loop: Any, fork: str = "awrecurse.slice") -> "DecideRanker":
+        """Build a ranker backed directly by an in-process awdecide.Loop (no HTTP).
+
+        Duck-typed against `awdecide.mcp.call(loop, ...)` / `loop.decide` + `loop.resolve`
+        so awrecurse keeps zero hard dependency on awdecide.
+        """
+        from awdecide.contract import Question  # optional lazy sibling import
+
+        def _local_post(path: str, body: dict) -> dict:
+            if path == "/decide/batch":
+                answers = []
+                for it in body.get("items") or []:
+                    d = loop.decide(
+                        str(it.get("domain") or fork),
+                        str(it.get("state") or ""),
+                        Question.bool(prompt=str(it.get("question") or "")),
+                    )
+                    answers.append(
+                        {
+                            "decision_id": d.id,
+                            "answer": d.value,
+                            "confidence": d.probability,
+                            "source": d.backend,
+                        }
+                    )
+                return {"answers": answers}
+            if path == "/decide/outcome":
+                did = str(body.get("decision_id") or "")
+                reward = float(body.get("reward") or 0.0)
+                if did and reward != 0.0:
+                    loop.resolve(did, reward > 0.0)
+                return {"ok": True}
+            raise ValueError(f"unsupported path {path!r}")
+
+        return cls(fork=fork, post=_local_post)
 
 
 __all__ = ["DecideRanker", "query_shape", "slice_fingerprint"]
