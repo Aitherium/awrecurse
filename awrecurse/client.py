@@ -66,10 +66,10 @@ def recurse_body(context: str, query: str, *, chunk_size: int = 2000,
         raise ValueError("context must not be empty")
     if not q:
         raise ValueError("query must not be empty")
-    if chunk_size < 100:
+    if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size < 100:
         raise ValueError("chunk_size must be >= 100 (smaller chunks produce "
                         "more calls than answers)")
-    if max_iterations < 1:
+    if isinstance(max_iterations, bool) or not isinstance(max_iterations, int) or max_iterations < 1:
         raise ValueError("max_iterations must be >= 1")
 
     return {
@@ -86,6 +86,7 @@ class RecurseClient:
     def __init__(self, base_url: Optional[str] = None, token: Optional[str] = None, *,
                  timeout: float = DEFAULT_TIMEOUT,
                  complete_fn: Optional[Callable[[str], str]] = None,
+                 ranker: Optional[object] = None,
                  verify: bool | str = True) -> None:
         """
         base_url     the service origin. If None, uses complete_fn (local mode).
@@ -95,12 +96,14 @@ class RecurseClient:
         timeout      request timeout in seconds.
         complete_fn  a local completion function (sync). If provided, recursion
                      runs locally without needing a service.
+        ranker       optional slice ranker (e.g. DecideRanker) for local mode.
         verify       never False against a real deployment; trust the CA instead.
         """
         self.base_url = base_url.rstrip("/") if base_url else None
-        self.token = token
+        self.token = token.strip() or None if isinstance(token, str) else None
         self.timeout = timeout
         self.complete_fn = complete_fn
+        self.ranker = ranker
         self.verify = verify
 
     def _http(self):
@@ -109,6 +112,16 @@ class RecurseClient:
         headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
         return httpx.Client(base_url=self.base_url, headers=headers,
                            timeout=self.timeout, verify=self.verify)
+
+    @staticmethod
+    def _decode_json(path: str, response) -> dict:
+        try:
+            data = response.json()
+        except Exception as exc:  # noqa: BLE001
+            raise RecurseError(f"{path}: invalid JSON response: {response.text[:200]!r}") from exc
+        if not isinstance(data, dict):
+            raise RecurseError(f"{path}: expected JSON object, got {type(data).__name__}")
+        return data
 
     def _post(self, path: str, body: dict) -> dict:
         if not self.base_url:
@@ -121,7 +134,7 @@ class RecurseClient:
             raise RecurseError(f"{path}: {exc}") from exc
         if r.status_code >= 400:
             raise RecurseError(f"{path}: HTTP {r.status_code}: {r.text[:300]}")
-        return r.json()
+        return self._decode_json(path, r)
 
     def _get(self, path: str) -> dict:
         if not self.base_url:
@@ -133,12 +146,12 @@ class RecurseClient:
             raise RecurseError(f"{path}: {exc}") from exc
         if r.status_code >= 400:
             raise RecurseError(f"{path}: HTTP {r.status_code}: {r.text[:300]}")
-        return r.json()
+        return self._decode_json(path, r)
 
     # ── Recursion ───────────────────────────────────────────────────────────
 
     def recurse(self, context: str, query: str, *, chunk_size: int = 2000,
-                max_iterations: int = 10) -> dict:
+                max_iterations: int = 10, ranker: Optional[object] = None) -> dict:
         """Recursively query a context larger than the model's window.
 
         If a local complete_fn was provided, uses local recursion.
@@ -158,8 +171,12 @@ class RecurseClient:
         if self.complete_fn:
             # Local recursion
             from awrecurse.engine import RecursionEngine
-            engine = RecursionEngine(self.complete_fn, chunk_size=chunk_size,
-                                     max_iterations=max_iterations)
+            engine = RecursionEngine(
+                self.complete_fn,
+                chunk_size=chunk_size,
+                max_iterations=max_iterations,
+                ranker=ranker if ranker is not None else self.ranker,
+            )
             result = engine.recurse(context, query)
             return result.to_dict()
 

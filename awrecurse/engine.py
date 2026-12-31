@@ -102,6 +102,10 @@ class RecursionEngine:
                 it asks the AitherOS decision door and teaches it what each
                 slice actually yielded. None = document order (the old path).
         """
+        if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size < 1:
+            raise ValueError(f"chunk_size must be an integer >= 1, got {chunk_size!r}")
+        if isinstance(max_iterations, bool) or not isinstance(max_iterations, int) or max_iterations < 1:
+            raise ValueError(f"max_iterations must be an integer >= 1, got {max_iterations!r}")
         self.complete_fn = complete_fn
         self.chunk_size = chunk_size
         self.max_iterations = max_iterations
@@ -140,7 +144,7 @@ class RecursionEngine:
             f"Question: {query}\n\n"
             f"Answer:"
         )
-        answer = self.complete_fn(prompt).strip()
+        answer = (self.complete_fn(prompt) or "").strip()
 
         # If model says it cannot answer, return empty
         if answer.upper() in ("NOT_FOUND", "[NOT_FOUND]", "NOT FOUND"):
@@ -155,15 +159,22 @@ class RecursionEngine:
         Returns:
             RLMResult with final_answer, slices_read, iterations, etc.
         """
-        if not context:
+        if not context or not context.strip():
             return RLMResult(
                 final_answer="",
                 success=False,
                 error="Context is empty",
             )
+        if not query or not query.strip():
+            return RLMResult(
+                final_answer="",
+                success=False,
+                error="Query is empty",
+            )
 
         chunks = self.chunk_context(context)
         slices_read = []
+        slices_examined = []
         answers = []
         iterations = 0
 
@@ -184,6 +195,8 @@ class RecursionEngine:
                 break
 
             iterations += 1
+            span = (start_char, start_char + len(chunk_text))
+            slices_examined.append(span)
             answer = self.query_chunk(chunk_text, query)
             if report is not None:
                 try:
@@ -192,7 +205,13 @@ class RecursionEngine:
                     self.last_ranker_error = f"outcome not recorded: {exc}"
             if answer:
                 answers.append(answer)
-                slices_read.append((start_char, start_char + len(chunk_text)))
+                slices_read.append(span)
+
+        trace = {
+            "total_chunks": len(chunks),
+            "slices_examined": slices_examined,
+            "ranker_error": self.last_ranker_error,
+        }
 
         # Aggregate answers
         if not answers:
@@ -202,6 +221,7 @@ class RecursionEngine:
                 iterations=iterations,
                 success=False,
                 error=f"No answer found in {len(chunks)} chunks after {iterations} iterations",
+                raw_trace=trace,
             )
 
         # If one answer, return it. If multiple, ask the model to synthesize.
@@ -215,7 +235,7 @@ class RecursionEngine:
                     + "\n".join(f"{i+1}. {a}" for i, a in enumerate(answers))
                     + "\n\nSynthesize these into one comprehensive answer:"
                 )
-                final_answer = self.complete_fn(synthesis_prompt).strip()
+                final_answer = (self.complete_fn(synthesis_prompt) or "").strip()
                 iterations += 1
             else:
                 # Hit iteration limit; just concatenate
@@ -226,11 +246,12 @@ class RecursionEngine:
             slices_read=slices_read,
             iterations=iterations,
             success=True,
+            raw_trace=trace,
         )
 
     def query_with_backend(self, context: str, query: str, backend_url: str,
-                          token: Optional[str] = None, model: str = "gpt-3.5-turbo",
-                          timeout: float = 60.0) -> RLMResult:
+                           token: Optional[str] = None, model: str = "gpt-3.5-turbo",
+                           timeout: float = 60.0) -> RLMResult:
         """Query a context using an OpenAI-compatible backend.
 
         Args:
@@ -246,34 +267,35 @@ class RecursionEngine:
         """
         import httpx
 
-        def _complete(prompt: str) -> str:
-            headers = {}
-            if token:
-                headers["Authorization"] = f"Bearer {token}"
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        base = backend_url.rstrip("/")
+        endpoint = "/chat/completions" if base.endswith("/v1") else "/v1/chat/completions"
 
-            payload = {
-                "model": model,
-                "messages": [{"role": "user", "content": prompt}],
-                "temperature": 0.3,
-            }
-
-            try:
-                with httpx.Client(base_url=backend_url, timeout=timeout) as client:
-                    resp = client.post("/v1/chat/completions", json=payload,
-                                      headers=headers)
+        with httpx.Client(base_url=base, headers=headers, timeout=timeout) as client:
+            def _complete(prompt: str) -> str:
+                payload = {
+                    "model": model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "temperature": 0.3,
+                }
+                try:
+                    resp = client.post(endpoint, json=payload)
                     if resp.status_code >= 400:
                         raise ValueError(
                             f"Backend {resp.status_code}: {resp.text[:200]}"
                         )
                     data = resp.json()
-                    return data["choices"][0]["message"]["content"].strip()
-            except Exception as exc:
-                raise ValueError(f"Backend error: {exc}") from exc
+                    content = data["choices"][0]["message"].get("content")
+                    return str(content or "").strip()
+                except Exception as exc:
+                    raise ValueError(f"Backend error: {exc}") from exc
 
-        # Temporarily set the completion function
-        old_fn = self.complete_fn
-        self.complete_fn = _complete
-        try:
-            return self.recurse(context, query)
-        finally:
-            self.complete_fn = old_fn
+            runner = RecursionEngine(
+                _complete,
+                chunk_size=self.chunk_size,
+                max_iterations=self.max_iterations,
+                ranker=self.ranker,
+            )
+            res = runner.recurse(context, query)
+            self.last_ranker_error = runner.last_ranker_error
+            return res

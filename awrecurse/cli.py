@@ -123,13 +123,13 @@ def _client(args: argparse.Namespace) -> RecurseClient:
     url = args.url or os.environ.get("AWRECURSE_URL")
     complete_fn = None
 
-    # If --complete is provided, try to use it as a local completion function
+    # If --complete is provided, refuse cleanly with exit 2 rather than an unhandled traceback.
     if args.complete:
-        # For the CLI, --complete would be a command to run; for this example,
-        # we require a Python callable. A real CLI might wrap an external command.
-        raise NotImplementedError(
-            "--complete requires passing a Python callable, not yet implemented for CLI"
+        print(
+            "awrecurse: --complete requires a Python callable via RecurseClient(complete_fn=...)",
+            file=sys.stderr,
         )
+        raise SystemExit(2)
 
     if not url and not complete_fn:
         print("no service URL: pass --url or set AWRECURSE_URL", file=sys.stderr)
@@ -150,14 +150,31 @@ def _show(result: dict, as_json: bool) -> None:
     slices = result.get("slices_read", [])
     if slices:
         print(f"Examined {len(slices)} slice(s) of the context:")
-        for start, end in slices:
-            print(f"  [{start:6d} - {end:6d}]")
+        for item in slices:
+            if isinstance(item, (list, tuple)) and len(item) == 2:
+                start, end = item
+                print(f"  [{int(start):6d} - {int(end):6d}]")
+            else:
+                print(f"  {item}")
     print()
 
     print(f"Iterations: {result.get('iterations', 0)}")
     print(f"Tokens: {result.get('tokens', '?')}")
     if not result.get("success"):
         print(f"Error: {result.get('error', 'unknown')}")
+
+
+def _add_shared_flags(parser: argparse.ArgumentParser, *, suppress: bool = False) -> None:
+    d_str = argparse.SUPPRESS if suppress else None
+    d_bool = argparse.SUPPRESS if suppress else False
+    parser.add_argument("--url", default=d_str, help="service origin (or AWRECURSE_URL)")
+    parser.add_argument("--token", default=d_str, help="bearer token (or AWRECURSE_TOKEN)")
+    parser.add_argument(
+        "--json", action="store_true", default=d_bool, help="print the raw response"
+    )
+    parser.add_argument(
+        "--complete", default=d_str, help="local Python callable (not yet CLI-supported)"
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -181,24 +198,25 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--self-test", action="store_true",
                     help="prove this client still holds its contract, offline")
-    ap.add_argument("--url", help="service origin (or AWRECURSE_URL)")
-    ap.add_argument("--token", help="bearer token (or AWRECURSE_TOKEN)")
-    ap.add_argument("--json", action="store_true", help="print the raw response")
-    ap.add_argument("--complete", help="local Python callable (not yet CLI-supported)")
+    _add_shared_flags(ap, suppress=False)
 
     sub = ap.add_subparsers(dest="cmd")
 
-    # ask subcommand
+    # ask subcommand (supports both --file/--query and positional <file> <query>)
     p = sub.add_parser("ask", help="ask a question about a large document")
-    p.add_argument("--file", required=True, help="path to the context file")
-    p.add_argument("--query", "-q", required=True, help="the question to ask")
+    _add_shared_flags(p, suppress=True)
+    p.add_argument("pos_file", nargs="?", default=None, help="optional positional path to context file")
+    p.add_argument("pos_query", nargs="?", default=None, help="optional positional question")
+    p.add_argument("--file", default=None, help="path to the context file")
+    p.add_argument("--query", "-q", default=None, help="the question to ask")
     p.add_argument("--chunk-size", type=int, default=2000,
                    help="characters per chunk (default: 2000)")
     p.add_argument("--max-iterations", type=int, default=10,
                    help="max recursive calls (default: 10)")
 
     # health subcommand
-    sub.add_parser("health", help="check service health")
+    hp = sub.add_parser("health", help="check service health")
+    _add_shared_flags(hp, suppress=True)
 
     args = ap.parse_args(argv)
 
@@ -210,18 +228,26 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.cmd == "ask":
-            if not os.path.exists(args.file):
-                print(f"awrecurse: file not found: {args.file}", file=sys.stderr)
+            file_path = args.file or args.pos_file
+            query = args.query or args.pos_query
+            if not file_path or not query:
+                print(
+                    "awrecurse: ask requires --file <path> --query <question> (or positional <file> <query>)",
+                    file=sys.stderr,
+                )
                 return 2
-            with open(args.file, "r", encoding="utf-8") as f:
+            if not os.path.isfile(file_path):
+                print(f"awrecurse: file not found: {file_path}", file=sys.stderr)
+                return 2
+            with open(file_path, "r", encoding="utf-8", errors="replace") as f:
                 context = f.read()
 
             c = _client(args)
-            result = c.recurse(context, args.query,
-                              chunk_size=args.chunk_size,
-                              max_iterations=args.max_iterations)
+            result = c.recurse(context, query,
+                               chunk_size=args.chunk_size,
+                               max_iterations=args.max_iterations)
             _show(result, args.json)
-            return 0
+            return 0 if result.get("success", True) else 1
 
         if args.cmd == "health":
             c = _client(args)

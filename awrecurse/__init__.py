@@ -33,10 +33,12 @@ from awrecurse.engine import (
     RecursionEngine,
     RLMResult,
 )
+from awrecurse.ranker import DecideRanker
 
 __version__ = "0.2.1"
 
 __all__ = [
+    "DecideRanker",
     "RecurseClient",
     "RecurseError",
     "RecursionEngine",
